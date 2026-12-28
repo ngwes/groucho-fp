@@ -1,7 +1,17 @@
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
+import { createFileSystemLayer } from "typescript/fs";
+import {
+    API,
+    flattenDiagnosticMessage,
+    ModuleDetectionKind,
+    ModuleKind,
+    ModuleResolutionKind,
+    ScriptTarget,
+    type CompilerOptions,
+    type Diagnostic,
+} from "typescript/sync";
 import { describe, expect, it } from "vitest";
 
 // Every ```ts / ```typescript block of the README compiles against the real API.
@@ -41,12 +51,12 @@ const blocks: Block[] = (() => {
     return found;
 })();
 
-const options: ts.CompilerOptions = {
+const options: CompilerOptions = {
     strict: true,
-    module: ts.ModuleKind.NodeNext,
-    moduleResolution: ts.ModuleResolutionKind.NodeNext,
-    moduleDetection: ts.ModuleDetectionKind.Force,
-    target: ts.ScriptTarget.ES2022,
+    module: ModuleKind.NodeNext,
+    moduleResolution: ModuleResolutionKind.NodeNext,
+    moduleDetection: ModuleDetectionKind.Force,
+    target: ScriptTarget.ES2022,
     types: ["node"],
     noEmit: true,
     skipLibCheck: true,
@@ -54,36 +64,32 @@ const options: ts.CompilerOptions = {
 };
 
 const diagnosticsByFile = (() => {
-    const sources = new Map(blocks.map(block => [block.fileName, block.code]));
-    const host = ts.createCompilerHost(options);
-    const readFile = host.readFile.bind(host);
-    const fileExists = host.fileExists.bind(host);
-    const getSourceFile = host.getSourceFile.bind(host);
-    host.readFile = fileName => sources.get(fileName.replace(/\\/g, "/")) ?? readFile(fileName);
-    host.fileExists = fileName => sources.has(fileName.replace(/\\/g, "/")) || fileExists(fileName);
-    host.getSourceFile = (fileName, languageVersion, ...rest) => {
-        const code = sources.get(fileName.replace(/\\/g, "/"));
-        return code === undefined
-            ? getSourceFile(fileName, languageVersion, ...rest)
-            : ts.createSourceFile(fileName, code, languageVersion, true);
-    };
+    // The compiler is a child process: close it even when something here throws
+    const api = new API({ cwd: root });
+    try {
+        const snapshot = api.createSnapshot({
+            // the blocks exist only in memory, laid over the files on disk
+            fileSystem: createFileSystemLayer(blocks.map(block => [block.fileName, block.code])),
+            createPrograms: [{ rootFiles: blocks.map(block => block.fileName), compilerOptions: options }],
+        });
+        const program = snapshot.operation.createdPrograms[0];
+        const global = [...program.getProgramDiagnostics(), ...program.getGlobalDiagnostics()];
 
-    const program = ts.createProgram([...sources.keys()], options, host);
-    const global = ts.getPreEmitDiagnostics(program).filter(diagnostic => diagnostic.file === undefined);
-
-    return new Map(blocks.map(block => {
-        const file = program.getSourceFile(block.fileName);
-        const own = file === undefined ? [] : ts.getPreEmitDiagnostics(program, file);
-        return [block.fileName, [...global, ...own]];
-    }));
+        return new Map(blocks.map(({ fileName }) => [fileName, [
+            ...global,
+            ...program.getSyntacticDiagnostics(fileName),
+            ...program.getSemanticDiagnostics(fileName),
+        ]]));
+    } finally {
+        api.close();
+    }
 })();
 
-const describeDiagnostic = (block: Block, diagnostic: ts.Diagnostic): string => {
-    const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n");
-    if (diagnostic.file === undefined || diagnostic.start === undefined) return message;
-    const { line } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
-    // +1 for the fence line, +1 because getLineAndCharacterOfPosition counts from 0
-    return `README.md:${block.line + line + 1}: ${message}`;
+const describeDiagnostic = (block: Block, diagnostic: Diagnostic): string => {
+    const message = flattenDiagnosticMessage(diagnostic, "\n");
+    if (diagnostic.startPosition === undefined) return message;
+    // +1 for the fence line, +1 because startPosition counts from 0
+    return `README.md:${block.line + diagnostic.startPosition.line + 1}: ${message}`;
 };
 
 describe("README examples", () => {
