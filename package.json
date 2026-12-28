@@ -37,7 +37,7 @@
     "prepare": "husky"
   },
   "devDependencies": {
-    "@commitlint/cli": "^20.5.0",
+    "@commitlint/cli": "^21.3.0",
     "@commitlint/config-conventional": "^20.5.0",
     "@ngwes/mini-fp": "^2.0.0",
     "@semantic-release/changelog": "^6.0.3",
